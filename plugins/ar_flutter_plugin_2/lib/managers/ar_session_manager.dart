@@ -13,6 +13,8 @@ import 'package:vector_math/vector_math_64.dart';
 typedef ARHitResultHandler = void Function(List<ARHitTestResult> hits);
 typedef ARPlaneResultHandler = void Function(int planeCount);
 typedef ErrorHandler = void Function(String error);
+typedef ARReticleHandler = void Function(bool isLocked, double distanceMeters);
+typedef ARProjectedPointsHandler = void Function(List<Offset?> points);
 
 /// Manages the session configuration, parameters and events of an [ARView]
 class ARSessionManager {
@@ -33,6 +35,12 @@ class ARSessionManager {
 
   /// Receives total number of Planes when a plane is detected and added to the view
   late ARPlaneResultHandler onPlaneDetected;
+
+  /// Callback when reticle locks onto a physical surface or loses it
+  ARReticleHandler? onReticleUpdated;
+
+  /// Callback receiving 2D screen projections of active 3D measurement points
+  ARProjectedPointsHandler? onPointsProjected;
 
   /// Callback that is triggered once error is triggered
   ErrorHandler? onError;
@@ -182,6 +190,16 @@ class ARSessionManager {
     }
   }
 
+  /// Sets the list of active 3D world points to continuously project to 2D screen coordinates
+  Future<bool> setActivePoints(List<Map<String, double>> points) async {
+    try {
+      final res = await _channel.invokeMethod<bool>('setActivePoints', {'points': points});
+      return res ?? false;
+    } catch (e) {
+      return false;
+    }
+  }
+
   Future<void> _platformCallHandler(MethodCall call) {
     if (debug) {
       print('_platformCallHandler call ${call.method} ${call.arguments}');
@@ -219,6 +237,28 @@ class ARSessionManager {
           if (onPlaneDetected != null) {
             final planeCountResult = call.arguments as int;
             onPlaneDetected(planeCountResult);
+          }
+          break;
+        case 'onReticleUpdated':
+          if (onReticleUpdated != null) {
+            final args = call.arguments as Map<dynamic, dynamic>;
+            final locked = args['locked'] as bool? ?? false;
+            final dist = (args['distance'] as num?)?.toDouble() ?? -1.0;
+            onReticleUpdated!(locked, dist);
+          }
+          break;
+        case 'onPointsProjected':
+          if (onPointsProjected != null) {
+            final rawList = call.arguments as List<dynamic>;
+            final offsets = rawList.map<Offset?>((item) {
+              final map = item as Map<dynamic, dynamic>;
+              final visible = map['visible'] as bool? ?? false;
+              if (!visible) return null;
+              final x = (map['x'] as num).toDouble();
+              final y = (map['y'] as num).toDouble();
+              return Offset(x, y);
+            }).toList();
+            onPointsProjected!(offsets);
           }
           break;
         case 'dispose':

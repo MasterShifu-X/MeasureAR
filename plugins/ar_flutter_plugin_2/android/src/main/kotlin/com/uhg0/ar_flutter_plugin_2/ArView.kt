@@ -13,6 +13,7 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.opengl.Matrix
 import androidx.lifecycle.Lifecycle
 import com.google.ar.core.Anchor.CloudAnchorState
 import com.google.ar.core.Config
@@ -95,6 +96,11 @@ class ArView(
     private var handleRotation = false
     private var isSessionPaused = false
 
+    private val activePoints3D = mutableListOf<FloatArray>()
+    private var lastReticleLocked = false
+    private var lastSurfaceDist = -1.0
+    private var lastReticleCheckTime = 0L
+
     private class PointCloudNode(
         modelInstance: ModelInstance,
         var id: Int,
@@ -116,6 +122,7 @@ class ArView(
                 "createMeasurementLine" -> handleCreateMeasurementLine(call, result)
                 "clearMeasurementLines" -> handleClearMeasurementLines(result)
                 "removeLastMeasurementLine" -> handleRemoveLastMeasurementLine(result)
+                "setActivePoints" -> handleSetActivePoints(call, result)
                 else -> result.notImplemented()
             }
         }
@@ -147,41 +154,62 @@ class ArView(
 
             sceneView.session?.update()?.let { frame ->
                 val hitResults = frame.hitTest(centerX, centerY)
-                val rawHits = hitResults.filter { hit ->
+
+                // 1. Prioritize tracked plane
+                val planeHit = hitResults.firstOrNull { hit ->
                     val trackable = hit.trackable
-                    (trackable is Plane && trackable.trackingState == TrackingState.TRACKING) ||
-                    (trackable is Point && trackable.trackingState == TrackingState.TRACKING) ||
-                    (trackable is InstantPlacementPoint && trackable.trackingState == TrackingState.TRACKING)
+                    trackable is Plane && trackable.trackingState == TrackingState.TRACKING
                 }
 
-                val finalHits = if (rawHits.isNotEmpty()) {
-                    rawHits
-                } else {
-                    try {
-                        frame.hitTestInstantPlacement(centerX, centerY, 2.0f)
-                    } catch (e: Exception) {
-                        emptyList()
+                // 2. Fallback to oriented feature point
+                val pointHit = if (planeHit == null) {
+                    hitResults.firstOrNull { hit ->
+                        val trackable = hit.trackable
+                        trackable is Point && trackable.trackingState == TrackingState.TRACKING &&
+                        trackable.orientationMode == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL
                     }
-                }
+                } else null
 
-                val validHits = finalHits.map { hit ->
-                    val hitType = if (hit.trackable is Plane) 1 else 2
-                    mapOf(
-                        "type" to hitType,
-                        "distance" to hit.distance.toDouble(),
-                        "position" to
-                            mapOf(
-                                "x" to hit.hitPose.tx().toDouble(),
-                                "y" to hit.hitPose.ty().toDouble(),
-                                "z" to hit.hitPose.tz().toDouble(),
+                val chosenHit = planeHit ?: pointHit
+
+                if (chosenHit != null) {
+                    val hitType = if (chosenHit.trackable is Plane) 1 else 2
+                    val hitData = listOf(
+                        mapOf(
+                            "type" to hitType,
+                            "distance" to chosenHit.distance.toDouble(),
+                            "position" to mapOf(
+                                "x" to chosenHit.hitPose.tx().toDouble(),
+                                "y" to chosenHit.hitPose.ty().toDouble(),
+                                "z" to chosenHit.hitPose.tz().toDouble(),
                             ),
+                        )
                     )
+                    notifyPlaneOrPointTap(hitData)
+                    result.success(true)
+                } else {
+                    notifyPlaneOrPointTap(emptyList())
+                    result.success(false)
                 }
-                notifyPlaneOrPointTap(validHits)
-                result.success(validHits.isNotEmpty())
             } ?: result.success(false)
         } catch (e: Exception) {
             result.error("HIT_TEST_CENTER_ERROR", e.message, null)
+        }
+    }
+
+    private fun handleSetActivePoints(call: MethodCall, result: MethodChannel.Result) {
+        try {
+            val points = call.argument<List<Map<String, Any>>>("points") ?: emptyList()
+            activePoints3D.clear()
+            for (pt in points) {
+                val x = ((pt["x"] as? Number) ?: 0.0).toFloat()
+                val y = ((pt["y"] as? Number) ?: 0.0).toFloat()
+                val z = ((pt["z"] as? Number) ?: 0.0).toFloat()
+                activePoints3D.add(floatArrayOf(x, y, z))
+            }
+            result.success(true)
+        } catch (e: Exception) {
+            result.error("SET_POINTS_ERROR", e.message, null)
         }
     }
 
@@ -639,6 +667,85 @@ class ArView(
                                         }
                                     }
                                 }
+
+                                // 1. Center Reticle Surface Tracking
+                                val now = System.currentTimeMillis()
+                                if (now - lastReticleCheckTime > 50) {
+                                    lastReticleCheckTime = now
+                                    val cx = sceneView.width / 2.0f
+                                    val cy = sceneView.height / 2.0f
+                                    if (cx > 0 && cy > 0) {
+                                        val centerHits = frame.hitTest(cx, cy)
+                                        val hasPlane = centerHits.any { h ->
+                                            val tr = h.trackable
+                                            tr is Plane && tr.trackingState == TrackingState.TRACKING
+                                        }
+                                        val hasPoint = if (!hasPlane) {
+                                            centerHits.any { h ->
+                                                val tr = h.trackable
+                                                tr is Point && tr.trackingState == TrackingState.TRACKING &&
+                                                tr.orientationMode == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL
+                                            }
+                                        } else false
+
+                                        val isLocked = hasPlane || hasPoint
+                                        val dist = if (isLocked) {
+                                            val h = centerHits.firstOrNull { 
+                                                it.trackable is Plane || 
+                                                (it.trackable is Point && (it.trackable as Point).orientationMode == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL)
+                                            }
+                                            h?.distance?.toDouble() ?: -1.0
+                                        } else -1.0
+
+                                        if (isLocked != lastReticleLocked || Math.abs(dist - lastSurfaceDist) > 0.05) {
+                                            lastReticleLocked = isLocked
+                                            lastSurfaceDist = dist
+                                            mainScope.launch {
+                                                sessionChannel.invokeMethod("onReticleUpdated", mapOf(
+                                                    "locked" to isLocked,
+                                                    "distance" to dist
+                                                ))
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 2. Project 3D Measurement Points to 2D Screen Coordinates
+                                if (activePoints3D.isNotEmpty()) {
+                                    val camera = frame.camera
+                                    if (camera.trackingState == TrackingState.TRACKING) {
+                                        val viewMatrix = FloatArray(16)
+                                        val projMatrix = FloatArray(16)
+                                        camera.getViewMatrix(viewMatrix, 0)
+                                        camera.getProjectionMatrix(projMatrix, 0, 0.05f, 100.0f)
+
+                                        val projectedList = ArrayList<Map<String, Any>>()
+                                        for (pt in activePoints3D) {
+                                            val worldPos = floatArrayOf(pt[0], pt[1], pt[2], 1.0f)
+                                            val eyePos = FloatArray(4)
+                                            Matrix.multiplyMV(eyePos, 0, viewMatrix, 0, worldPos, 0)
+
+                                            if (eyePos[2] < 0) {
+                                                val clipPos = FloatArray(4)
+                                                Matrix.multiplyMV(clipPos, 0, projMatrix, 0, eyePos, 0)
+                                                val w = clipPos[3]
+                                                if (w > 0.001f) {
+                                                    val ndcX = clipPos[0] / w
+                                                    val ndcY = clipPos[1] / w
+                                                    val screenX = (ndcX + 1.0) * 0.5 * sceneView.width.toDouble()
+                                                    val screenY = (1.0 - ndcY) * 0.5 * sceneView.height.toDouble()
+                                                    projectedList.add(mapOf("x" to screenX, "y" to screenY, "visible" to true))
+                                                    continue
+                                                }
+                                            }
+                                            projectedList.add(mapOf("x" to 0.0, "y" to 0.0, "visible" to false))
+                                        }
+
+                                        mainScope.launch {
+                                            sessionChannel.invokeMethod("onPointsProjected", projectedList)
+                                        }
+                                    }
+                                }
                             }
                         }
                     } catch (e: Exception) {
@@ -678,39 +785,39 @@ class ArView(
                             session?.update()?.let { frame ->
                                 val hitResults = frame.hitTest(motionEvent)
 
-                                Log.d("ArView", "Hit Results count: ${hitResults.size}")
-
-                                val rawHits = hitResults.filter { hit ->
+                                val planeHit = hitResults.firstOrNull { hit ->
                                     val trackable = hit.trackable
-                                    (trackable is Plane && trackable.trackingState == TrackingState.TRACKING) ||
-                                    (trackable is Point && trackable.trackingState == TrackingState.TRACKING) ||
-                                    (trackable is InstantPlacementPoint && trackable.trackingState == TrackingState.TRACKING)
+                                    trackable is Plane && trackable.trackingState == TrackingState.TRACKING
                                 }
-
-                                val finalHits = if (rawHits.isNotEmpty()) {
-                                    rawHits
-                                } else {
-                                    try {
-                                        frame.hitTestInstantPlacement(motionEvent.x, motionEvent.y, 2.0f)
-                                    } catch (e: Exception) {
-                                        emptyList()
+                                val pointHit = if (planeHit == null) {
+                                    hitResults.firstOrNull { hit ->
+                                        val trackable = hit.trackable
+                                        trackable is Point && trackable.trackingState == TrackingState.TRACKING &&
+                                        trackable.orientationMode == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL
                                     }
-                                }
+                                } else null
 
-                                val validHits = finalHits.map { hit ->
-                                    val hitType = if (hit.trackable is Plane) 1 else 2
-                                    mapOf(
-                                        "type" to hitType,
-                                        "distance" to hit.distance.toDouble(),
-                                        "position" to
+                                val chosenHit = planeHit ?: pointHit
+
+                                if (chosenHit != null) {
+                                    val hitType = if (chosenHit.trackable is Plane) 1 else 2
+                                    notifyPlaneOrPointTap(
+                                        listOf(
                                             mapOf(
-                                                "x" to hit.hitPose.tx().toDouble(),
-                                                "y" to hit.hitPose.ty().toDouble(),
-                                                "z" to hit.hitPose.tz().toDouble(),
-                                            ),
+                                                "type" to hitType,
+                                                "distance" to chosenHit.distance.toDouble(),
+                                                "position" to
+                                                    mapOf(
+                                                        "x" to chosenHit.hitPose.tx().toDouble(),
+                                                        "y" to chosenHit.hitPose.ty().toDouble(),
+                                                        "z" to chosenHit.hitPose.tz().toDouble(),
+                                                    ),
+                                            )
+                                        )
                                     )
+                                } else {
+                                    notifyPlaneOrPointTap(emptyList())
                                 }
-                                notifyPlaneOrPointTap(validHits)
                             }
                             true
                         }
