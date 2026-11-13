@@ -8,6 +8,7 @@ import 'package:ar_flutter_plugin_2/managers/ar_session_manager.dart';
 import 'package:ar_flutter_plugin_2/models/ar_hittest_result.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:measure_ar/core/utils/geometry_utils.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:vector_math/vector_math_64.dart' as vector;
 
@@ -22,7 +23,7 @@ class MeasureArFeasibilityApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'MeasureAR Feasibility Test',
+      title: 'MeasureAR Instant Feasibility',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(
@@ -57,10 +58,12 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
   ARSessionManager? _arSessionManager;
   int _detectedPlaneCount = 0;
   bool _showPlanes = true;
+  final bool _showFeaturePoints = true;
 
   // Hit-test state & captured real-world 3D coordinates
   final List<CapturedHitPoint> _capturedPoints = [];
-  String _statusMessage = 'Initializing AR environment...';
+  double? _measuredDistanceMeters;
+  String _statusMessage = 'Aim at an object or surface and tap to measure.';
 
   @override
   void initState() {
@@ -73,7 +76,6 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
       _isCheckingPermissions = true;
     });
 
-    // 1. Check native ARCore availability
     try {
       final String? availability =
           await _nativeChannel.invokeMethod<String>('checkArAvailability');
@@ -82,7 +84,6 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
       _arCoreAvailability = 'Error: ${e.message}';
     }
 
-    // 2. Check Depth API support
     try {
       final bool? depthSupported =
           await _nativeChannel.invokeMethod<bool>('checkDepthSupport');
@@ -91,7 +92,6 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
       _depthSupportStatus = 'Unavailable';
     }
 
-    // 3. Request camera permission
     final status = await Permission.camera.request();
     final granted = status.isGranted;
 
@@ -102,7 +102,7 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
         if (!granted) {
           _statusMessage = 'Camera permission required to initialize AR view.';
         } else {
-          _statusMessage = 'Camera ready. Loading ARCore session...';
+          _statusMessage = 'Instant AR ready. Tap point 1 on your object.';
         }
       });
     }
@@ -124,61 +124,52 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
 
     _arSessionManager!.onInitialize(
       showAnimatedGuide: true,
-      showFeaturePoints: false,
+      showFeaturePoints: _showFeaturePoints,
       showPlanes: _showPlanes,
       showWorldOrigin: false,
       handleTaps: true,
     );
     objectManager.onInitialize();
 
-    // Listen to horizontal plane detection
     _arSessionManager!.onPlaneDetected = (int count) {
       if (mounted) {
         setState(() {
           _detectedPlaneCount = count;
-          if (count > 0 && _capturedPoints.isEmpty) {
-            _statusMessage =
-                'Plane detected! Tap anywhere on the highlighted surface.';
-          }
         });
       }
     };
 
-    // Listen to screen-tap hit tests
     _arSessionManager!.onPlaneOrPointTap = _handleScreenTapHitTest;
 
-    // Listen to errors
     _arSessionManager!.onError = (String error) {
       if (mounted) {
         setState(() {
-          _statusMessage = 'AR Error: $error';
+          _statusMessage = 'AR Notice: $error';
         });
       }
     };
 
     setState(() {
-      _statusMessage = 'Move phone slowly to detect horizontal surfaces.';
+      _statusMessage = 'Instant AR active. Tap any point on your object.';
     });
   }
 
   void _handleScreenTapHitTest(List<ARHitTestResult> hits) {
     if (hits.isEmpty) {
       setState(() {
-        _statusMessage =
-            'No plane intersected. Aim at a flat, textured surface and tap again.';
+        _statusMessage = 'Tap missed. Move phone slightly closer and tap the object again.';
       });
       return;
     }
 
-    // Find plane hit result
-    final planeHit = hits.firstWhere(
+    // Prefer plane hit if available, otherwise use instant/point hit
+    final hit = hits.firstWhere(
       (h) => h.type == ARHitTestResultType.plane,
       orElse: () => hits.first,
     );
 
-    // Extract real-world 3D coordinates (meters) from the 4x4 transform matrix
-    final vector.Vector3 translation = planeHit.worldTransform.getTranslation();
-    final double distance = planeHit.distance;
+    final vector.Vector3 translation = hit.worldTransform.getTranslation();
+    final double distance = hit.distance;
 
     final captured = CapturedHitPoint(
       id: _capturedPoints.length + 1,
@@ -186,24 +177,32 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
       y: translation.y,
       z: translation.z,
       distanceFromCamera: distance,
-      type: planeHit.type == ARHitTestResultType.plane ? 'Plane' : 'Point',
+      type: hit.type == ARHitTestResultType.plane ? 'Plane' : 'Instant Point',
       timestamp: DateTime.now(),
-    );
-
-    debugPrint(
-      '🎯 AR Hit Result #${captured.id}: '
-      'X=${captured.x.toStringAsFixed(4)}m, '
-      'Y=${captured.y.toStringAsFixed(4)}m, '
-      'Z=${captured.z.toStringAsFixed(4)}m, '
-      'Dist=${captured.distanceFromCamera.toStringAsFixed(3)}m, '
-      'Type=${captured.type}',
     );
 
     setState(() {
       _capturedPoints.add(captured);
-      _statusMessage =
-          'Hit #${captured.id} captured: (${captured.x.toStringAsFixed(3)}, '
-          '${captured.y.toStringAsFixed(3)}, ${captured.z.toStringAsFixed(3)})m';
+
+      // If we have at least 2 points, calculate distance between the last two points
+      if (_capturedPoints.length >= 2) {
+        final p1 = _capturedPoints[_capturedPoints.length - 2];
+        final p2 = _capturedPoints[_capturedPoints.length - 1];
+        final dist = GeometryUtils.calculateDistanceMeters(
+          x1: p1.x,
+          y1: p1.y,
+          z1: p1.z,
+          x2: p2.x,
+          y2: p2.y,
+          z2: p2.z,
+        );
+        _measuredDistanceMeters = dist;
+        _statusMessage =
+            'Measured P${p1.id} ➔ P${p2.id}: ${(dist * 100).toStringAsFixed(1)} cm (${dist.toStringAsFixed(3)} m)';
+      } else {
+        _measuredDistanceMeters = null;
+        _statusMessage = 'Point 1 placed! Now tap Point 2 on the opposite side of the object.';
+      }
     });
   }
 
@@ -217,8 +216,34 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
   void _clearPoints() {
     setState(() {
       _capturedPoints.clear();
-      _statusMessage = 'Coordinates cleared. Tap a surface to capture a new point.';
+      _measuredDistanceMeters = null;
+      _statusMessage = 'Points cleared. Tap Point 1 to start measuring.';
     });
+  }
+
+  void _undoPoint() {
+    if (_capturedPoints.isNotEmpty) {
+      setState(() {
+        _capturedPoints.removeLast();
+        if (_capturedPoints.length >= 2) {
+          final p1 = _capturedPoints[_capturedPoints.length - 2];
+          final p2 = _capturedPoints[_capturedPoints.length - 1];
+          _measuredDistanceMeters = GeometryUtils.calculateDistanceMeters(
+            x1: p1.x,
+            y1: p1.y,
+            z1: p1.z,
+            x2: p2.x,
+            y2: p2.y,
+            z2: p2.z,
+          );
+        } else {
+          _measuredDistanceMeters = null;
+          _statusMessage = _capturedPoints.isEmpty
+              ? 'Tap Point 1 on the object to start.'
+              : 'Point 1 set. Tap Point 2 to measure.';
+        }
+      });
+    }
   }
 
   @override
@@ -232,11 +257,11 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
                 ? _buildPermissionPrompt()
                 : Stack(
                     children: [
-                      // 1. Live AR Camera View
+                      // 1. Live AR Camera View (Horizontal & Vertical + Instant Placement)
                       ARView(
                         onARViewCreated: _onARViewCreated,
                         planeDetectionConfig:
-                            PlaneDetectionConfig.horizontal,
+                            PlaneDetectionConfig.horizontalAndVertical,
                       ),
 
                       // 2. Center Crosshair Reticle for Tap Guidance
@@ -250,12 +275,12 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
                         ),
                       ),
 
-                      // 3. Top Diagnostic HUD Overlay
+                      // 3. Top Diagnostic & Measurement Banner
                       Positioned(
                         top: 12,
                         left: 12,
                         right: 12,
-                        child: _buildDiagnosticHUD(),
+                        child: _buildTopBanner(),
                       ),
 
                       // 4. Bottom Controls & Captured Coordinate List
@@ -302,80 +327,105 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
     );
   }
 
-  Widget _buildDiagnosticHUD() {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.75),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.white24),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text(
-                'Milestone 0: AR Feasibility',
-                style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 14,
-                  color: Color(0xFF64D2FF),
-                ),
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: _arCoreAvailability.contains('INSTALLED')
-                      ? Colors.green.withValues(alpha: 0.3)
-                      : Colors.orange.withValues(alpha: 0.3),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Text(
-                  _arCoreAvailability,
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w600,
-                    color: _arCoreAvailability.contains('INSTALLED')
-                        ? Colors.greenAccent
-                        : Colors.orangeAccent,
+  Widget _buildTopBanner() {
+    return Column(
+      children: [
+        if (_measuredDistanceMeters != null)
+          Container(
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            decoration: BoxDecoration(
+              color: const Color(0xFF007AFF).withValues(alpha: 0.9),
+              borderRadius: BorderRadius.circular(16),
+              boxShadow: const [
+                BoxShadow(color: Colors.black45, blurRadius: 10, offset: Offset(0, 4)),
+              ],
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Icon(Icons.straighten, color: Colors.white, size: 26),
+                const SizedBox(width: 10),
+                Text(
+                  '${(_measuredDistanceMeters! * 100).toStringAsFixed(1)} cm',
+                  style: const TextStyle(
+                    fontSize: 24,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
                   ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Row(
-            children: [
-              _buildBadge(
-                'Planes: $_detectedPlaneCount',
-                _detectedPlaneCount > 0 ? Colors.green : Colors.grey,
-              ),
-              const SizedBox(width: 8),
-              _buildBadge(
-                'Depth API: $_depthSupportStatus',
-                _depthSupportStatus == 'Supported' ? Colors.blue : Colors.grey,
-              ),
-              const SizedBox(width: 8),
-              _buildBadge(
-                'Hits: ${_capturedPoints.length}',
-                _capturedPoints.isNotEmpty ? Colors.amber : Colors.grey,
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Text(
-            _statusMessage,
-            style: const TextStyle(
-              fontSize: 12,
-              color: Colors.white,
-              fontWeight: FontWeight.w500,
+                const SizedBox(width: 8),
+                Text(
+                  '(${_measuredDistanceMeters!.toStringAsFixed(3)} m / ${GeometryUtils.metersToInches(_measuredDistanceMeters!).toStringAsFixed(1)} in)',
+                  style: const TextStyle(
+                    fontSize: 13,
+                    color: Colors.white70,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
             ),
           ),
-        ],
-      ),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: 0.8),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: Colors.white24),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    'Instant AR Measure',
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 13,
+                      color: Color(0xFF64D2FF),
+                    ),
+                  ),
+                  Row(
+                    children: [
+                      _buildBadge(
+                        'AR: ${_arCoreAvailability.contains('INSTALLED') ? 'Ready' : _arCoreAvailability}',
+                        _arCoreAvailability.contains('INSTALLED') ? Colors.green : Colors.orange,
+                      ),
+                      const SizedBox(width: 6),
+                      _buildBadge(
+                        'Depth: $_depthSupportStatus',
+                        _depthSupportStatus == 'Supported' ? Colors.blue : Colors.grey,
+                      ),
+                      const SizedBox(width: 6),
+                      _buildBadge(
+                        'Instant: ON',
+                        Colors.green,
+                      ),
+                      const SizedBox(width: 6),
+                      _buildBadge(
+                        'Planes: $_detectedPlaneCount',
+                        _detectedPlaneCount > 0 ? Colors.green : Colors.grey,
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                _statusMessage,
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: Colors.white,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 
@@ -409,9 +459,9 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              const Text(
-                'Real-World 3D Coordinates',
-                style: TextStyle(
+              Text(
+                'Captured Points (${_capturedPoints.length})',
+                style: const TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.bold,
                   color: Colors.white,
@@ -419,6 +469,15 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
               ),
               Row(
                 children: [
+                  IconButton(
+                    iconSize: 20,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    icon: const Icon(Icons.undo, color: Colors.amberAccent),
+                    tooltip: 'Undo Last Point',
+                    onPressed: _capturedPoints.isEmpty ? null : _undoPoint,
+                  ),
+                  const SizedBox(width: 12),
                   IconButton(
                     iconSize: 20,
                     padding: EdgeInsets.zero,
@@ -446,19 +505,19 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
           const Divider(color: Colors.white24, height: 12),
           if (_capturedPoints.isEmpty)
             const Padding(
-              padding: EdgeInsets.symmetric(vertical: 12),
+              padding: EdgeInsets.symmetric(vertical: 10),
               child: Text(
-                'No tap hit yet. Point camera at a detected horizontal plane and tap to capture 3D coordinate (X, Y, Z in meters).',
+                'Point camera at your object and tap to place Point 1, then tap Point 2 to get instant 3D distance.',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 11, color: Colors.white60),
               ),
             )
           else
             SizedBox(
-              height: 120,
+              height: 110,
               child: ListView.separated(
                 itemCount: _capturedPoints.length,
-                separatorBuilder: (context, _) => const Divider(color: Colors.white12, height: 8),
+                separatorBuilder: (context, _) => const Divider(color: Colors.white12, height: 6),
                 itemBuilder: (context, index) {
                   final pt = _capturedPoints[_capturedPoints.length - 1 - index];
                   return Row(
@@ -468,10 +527,10 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
                         children: [
                           CircleAvatar(
                             radius: 10,
-                            backgroundColor: Colors.blueAccent,
+                            backgroundColor: pt.id % 2 == 1 ? Colors.blueAccent : Colors.tealAccent,
                             child: Text(
                               '${pt.id}',
-                              style: const TextStyle(fontSize: 10, color: Colors.white),
+                              style: const TextStyle(fontSize: 10, color: Colors.black, fontWeight: FontWeight.bold),
                             ),
                           ),
                           const SizedBox(width: 8),
@@ -479,7 +538,7 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                'X: ${pt.x.toStringAsFixed(4)}m | Y: ${pt.y.toStringAsFixed(4)}m | Z: ${pt.z.toStringAsFixed(4)}m',
+                                'X: ${pt.x.toStringAsFixed(3)}m | Y: ${pt.y.toStringAsFixed(3)}m | Z: ${pt.z.toStringAsFixed(3)}m',
                                 style: const TextStyle(
                                   fontSize: 11,
                                   fontFamily: 'monospace',
@@ -488,7 +547,7 @@ class _ArFeasibilityScreenState extends State<ArFeasibilityScreen> {
                                 ),
                               ),
                               Text(
-                                'Dist: ${pt.distanceFromCamera.toStringAsFixed(3)}m (${(pt.distanceFromCamera * 100).toStringAsFixed(1)}cm) • ${pt.type}',
+                                'Dist: ${pt.distanceFromCamera.toStringAsFixed(2)}m • ${pt.type}',
                                 style: const TextStyle(fontSize: 10, color: Colors.white60),
                               ),
                             ],

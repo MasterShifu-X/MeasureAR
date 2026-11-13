@@ -48,3 +48,4 @@ class GeometryUtils {
   /// Converts meters to feet (1 foot = 0.3048 meters)
   static double metersToFeet(double meters) => meters * 3.280839895;
 }
+
