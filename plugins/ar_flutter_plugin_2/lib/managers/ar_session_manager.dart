@@ -128,6 +128,60 @@ class ARSessionManager {
     });
   }
 
+  /// Triggers a hit test at the exact center of the AR screen (reticle location)
+  Future<bool> hitTestCenter() async {
+    try {
+      final res = await _channel.invokeMethod<bool>('hitTestCenter');
+      return res ?? false;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /// Renders a real 3D yellow cylinder line and white endpoint spheres in the physical space
+  Future<bool> createMeasurementLine({
+    required double x1,
+    required double y1,
+    required double z1,
+    required double x2,
+    required double y2,
+    required double z2,
+  }) async {
+    try {
+      final res = await _channel.invokeMethod<bool>('createMeasurementLine', {
+        'x1': x1,
+        'y1': y1,
+        'z1': z1,
+        'x2': x2,
+        'y2': y2,
+        'z2': z2,
+      });
+      return res ?? false;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /// Clears all 3D measurement line and sphere nodes from the AR scene
+  Future<bool> clearMeasurementLines() async {
+    try {
+      final res = await _channel.invokeMethod<bool>('clearMeasurementLines');
+      return res ?? false;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /// Removes the most recent 3D measurement line from the AR scene
+  Future<bool> removeLastMeasurementLine() async {
+    try {
+      final res = await _channel.invokeMethod<bool>('removeLastMeasurementLine');
+      return res ?? false;
+    } catch (e) {
+      return false;
+    }
+  }
+
   Future<void> _platformCallHandler(MethodCall call) {
     if (debug) {
       print('_platformCallHandler call ${call.method} ${call.arguments}');

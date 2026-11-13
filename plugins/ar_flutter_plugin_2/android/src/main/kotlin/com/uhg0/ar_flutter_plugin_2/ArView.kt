@@ -53,6 +53,8 @@ import io.github.sceneview.material.setTexture
 import io.github.sceneview.ar.scene.PlaneRenderer
 import io.flutter.FlutterInjector
 import io.github.sceneview.node.CylinderNode
+import io.github.sceneview.node.SphereNode
+import dev.romainguy.kotlin.math.Float3
 import io.github.sceneview.math.Direction
 import io.github.sceneview.math.Rotation
 import io.github.sceneview.math.Scale
@@ -110,6 +112,10 @@ class ArView(
                 "snapshot" -> handleSnapshot(result)
                 "disableCamera" -> handleDisableCamera(result)
                 "enableCamera" -> handleEnableCamera(result)
+                "hitTestCenter" -> handleHitTestCenter(result)
+                "createMeasurementLine" -> handleCreateMeasurementLine(call, result)
+                "clearMeasurementLines" -> handleClearMeasurementLines(result)
+                "removeLastMeasurementLine" -> handleRemoveLastMeasurementLine(result)
                 else -> result.notImplemented()
             }
         }
@@ -129,6 +135,157 @@ class ArView(
             result.success(null)
         } catch (e: Exception) {
             result.error("ENABLE_CAMERA_ERROR", e.message, null)
+        }
+    }
+
+    private val measurementNodes = mutableListOf<Node>()
+
+    private fun handleHitTestCenter(result: MethodChannel.Result) {
+        try {
+            val centerX = sceneView.width / 2.0f
+            val centerY = sceneView.height / 2.0f
+
+            sceneView.session?.update()?.let { frame ->
+                val hitResults = frame.hitTest(centerX, centerY)
+                val rawHits = hitResults.filter { hit ->
+                    val trackable = hit.trackable
+                    (trackable is Plane && trackable.trackingState == TrackingState.TRACKING) ||
+                    (trackable is Point && trackable.trackingState == TrackingState.TRACKING) ||
+                    (trackable is InstantPlacementPoint && trackable.trackingState == TrackingState.TRACKING)
+                }
+
+                val finalHits = if (rawHits.isNotEmpty()) {
+                    rawHits
+                } else {
+                    try {
+                        frame.hitTestInstantPlacement(centerX, centerY, 2.0f)
+                    } catch (e: Exception) {
+                        emptyList()
+                    }
+                }
+
+                val validHits = finalHits.map { hit ->
+                    val hitType = if (hit.trackable is Plane) 1 else 2
+                    mapOf(
+                        "type" to hitType,
+                        "distance" to hit.distance.toDouble(),
+                        "position" to
+                            mapOf(
+                                "x" to hit.hitPose.tx().toDouble(),
+                                "y" to hit.hitPose.ty().toDouble(),
+                                "z" to hit.hitPose.tz().toDouble(),
+                            ),
+                    )
+                }
+                notifyPlaneOrPointTap(validHits)
+                result.success(validHits.isNotEmpty())
+            } ?: result.success(false)
+        } catch (e: Exception) {
+            result.error("HIT_TEST_CENTER_ERROR", e.message, null)
+        }
+    }
+
+    private fun handleCreateMeasurementLine(call: MethodCall, result: MethodChannel.Result) {
+        try {
+            val x1 = (call.argument<Double>("x1") ?: return).toFloat()
+            val y1 = (call.argument<Double>("y1") ?: return).toFloat()
+            val z1 = (call.argument<Double>("z1") ?: return).toFloat()
+            val x2 = (call.argument<Double>("x2") ?: return).toFloat()
+            val y2 = (call.argument<Double>("y2") ?: return).toFloat()
+            val z2 = (call.argument<Double>("z2") ?: return).toFloat()
+
+            val dx = x2 - x1
+            val dy = y2 - y1
+            val dz = z2 - z1
+            val distance = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+            if (distance <= 0.001f) {
+                result.success(false)
+                return
+            }
+
+            val engine = sceneView.engine
+            val materialLoader = MaterialLoader(engine, viewContext)
+            val yellowMaterial = materialLoader.createColorInstance(
+                color = colorOf(1.0f, 0.84f, 0.04f, 1f),
+                metallic = 0.0f,
+                roughness = 0.2f
+            )
+            val whiteMaterial = materialLoader.createColorInstance(
+                color = colorOf(1f, 1f, 1f, 1f),
+                metallic = 0.0f,
+                roughness = 0.2f
+            )
+
+            val rootLineNode = Node(engine = engine)
+            rootLineNode.position = ScenePosition(x1, y1, z1)
+
+            val startSphere = SphereNode(
+                engine = engine,
+                radius = 0.007f,
+                materialInstance = whiteMaterial
+            ).apply {
+                position = ScenePosition(0f, 0f, 0f)
+            }
+
+            val endSphere = SphereNode(
+                engine = engine,
+                radius = 0.007f,
+                materialInstance = whiteMaterial
+            ).apply {
+                position = ScenePosition(0f, 0f, -distance)
+            }
+
+            val cylinder = CylinderNode(
+                engine = engine,
+                radius = 0.003f,
+                height = distance,
+                materialInstance = yellowMaterial
+            ).apply {
+                position = ScenePosition(0f, 0f, -distance / 2f)
+                rotation = SceneRotation(90f, 0f, 0f)
+            }
+
+            rootLineNode.addChildNode(startSphere)
+            rootLineNode.addChildNode(endSphere)
+            rootLineNode.addChildNode(cylinder)
+
+            rootLineNode.lookAt(targetWorldPosition = Float3(x2, y2, z2))
+
+            sceneView.addChildNode(rootLineNode)
+            measurementNodes.add(rootLineNode)
+
+            result.success(true)
+        } catch (e: Exception) {
+            e.printStackTrace()
+            result.error("CREATE_LINE_ERROR", e.message, null)
+        }
+    }
+
+    private fun handleClearMeasurementLines(result: MethodChannel.Result) {
+        try {
+            measurementNodes.forEach { node ->
+                sceneView.removeChildNode(node)
+                node.destroy()
+            }
+            measurementNodes.clear()
+            result.success(true)
+        } catch (e: Exception) {
+            result.error("CLEAR_LINES_ERROR", e.message, null)
+        }
+    }
+
+    private fun handleRemoveLastMeasurementLine(result: MethodChannel.Result) {
+        try {
+            if (measurementNodes.isNotEmpty()) {
+                val last = measurementNodes.removeAt(measurementNodes.size - 1)
+                sceneView.removeChildNode(last)
+                last.destroy()
+                result.success(true)
+            } else {
+                result.success(false)
+            }
+        } catch (e: Exception) {
+            result.error("REMOVE_LAST_LINE_ERROR", e.message, null)
         }
     }
     private val onObjectMethodCall =
