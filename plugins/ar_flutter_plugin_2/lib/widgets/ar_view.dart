@@ -142,11 +142,15 @@ class ARView extends StatefulWidget {
   /// Configures whether or not to display the device's platform type above the AR view. Defaults to false
   final bool showPlatformType;
 
+  /// When true, skips the plugin's internal camera permission prompt because the parent app manages permissions.
+  final bool managePermissionsExternally;
+
   ARView(
       {Key? key,
       required this.onARViewCreated,
       this.planeDetectionConfig = PlaneDetectionConfig.none,
       this.showPlatformType = false,
+      this.managePermissionsExternally = false,
       this.permissionPromptDescription =
           "Camera permission must be given to the app for AR functions to work",
       this.permissionPromptButtonText = "Grant Permission",
@@ -156,6 +160,7 @@ class ARView extends StatefulWidget {
   @override
   _ARViewState createState() => _ARViewState(
       showPlatformType: this.showPlatformType,
+      managePermissionsExternally: this.managePermissionsExternally,
       permissionPromptDescription: this.permissionPromptDescription,
       permissionPromptButtonText: this.permissionPromptButtonText,
       permissionPromptParentalRestriction:
@@ -165,12 +170,14 @@ class ARView extends StatefulWidget {
 class _ARViewState extends State<ARView> {
   PermissionStatus _cameraPermission = PermissionStatus.denied;
   bool showPlatformType;
+  bool managePermissionsExternally;
   String permissionPromptDescription;
   String permissionPromptButtonText;
   String permissionPromptParentalRestriction;
 
   _ARViewState(
       {required this.showPlatformType,
+      required this.managePermissionsExternally,
       required this.permissionPromptDescription,
       required this.permissionPromptButtonText,
       required this.permissionPromptParentalRestriction});
@@ -178,7 +185,11 @@ class _ARViewState extends State<ARView> {
   @override
   void initState() {
     super.initState();
-    initCameraPermission();
+    if (managePermissionsExternally) {
+      _cameraPermission = PermissionStatus.granted;
+    } else {
+      initCameraPermission();
+    }
   }
 
   initCameraPermission() async {

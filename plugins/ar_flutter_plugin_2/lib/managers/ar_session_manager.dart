@@ -1,5 +1,4 @@
 import 'dart:math' show sqrt;
-import 'dart:typed_data';
 
 import 'package:ar_flutter_plugin_2/datatypes/config_planedetection.dart';
 import 'package:ar_flutter_plugin_2/models/ar_anchor.dart';
@@ -9,12 +8,126 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:vector_math/vector_math_64.dart';
 
+class ReticleHitInfo {
+  final bool locked;
+  final double distanceMeters;
+  final double? x;
+  final double? y;
+  final double? z;
+  final String hitType;
+  final String planeOrientation;
+  final String trackingState;
+  final String failureReason;
+
+  const ReticleHitInfo({
+    required this.locked,
+    required this.distanceMeters,
+    this.x,
+    this.y,
+    this.z,
+    this.hitType = 'none',
+    this.planeOrientation = 'none',
+    this.trackingState = 'PAUSED',
+    this.failureReason = 'NONE',
+  });
+
+  factory ReticleHitInfo.fromMap(Map<dynamic, dynamic> map) {
+    return ReticleHitInfo(
+      locked: map['locked'] as bool? ?? false,
+      distanceMeters: (map['distance'] as num?)?.toDouble() ?? -1.0,
+      x: (map['x'] as num?)?.toDouble(),
+      y: (map['y'] as num?)?.toDouble(),
+      z: (map['z'] as num?)?.toDouble(),
+      hitType: map['hitType'] as String? ?? 'none',
+      planeOrientation: map['planeOrientation'] as String? ?? 'none',
+      trackingState: map['trackingState'] as String? ?? 'PAUSED',
+      failureReason: map['failureReason'] as String? ?? 'NONE',
+    );
+  }
+}
+
+class NativeHitPoint {
+  final double x;
+  final double y;
+  final double z;
+  final double distanceMeters;
+  final String hitType;
+  final String planeOrientation;
+  final bool isHighConfidence;
+  final String anchorId;
+  final String trackingState;
+
+  const NativeHitPoint({
+    required this.x,
+    required this.y,
+    required this.z,
+    required this.distanceMeters,
+    required this.hitType,
+    required this.planeOrientation,
+    required this.isHighConfidence,
+    required this.anchorId,
+    required this.trackingState,
+  });
+
+  factory NativeHitPoint.fromMap(Map<dynamic, dynamic> map) {
+    return NativeHitPoint(
+      x: (map['x'] as num).toDouble(),
+      y: (map['y'] as num).toDouble(),
+      z: (map['z'] as num).toDouble(),
+      distanceMeters: (map['distance'] as num?)?.toDouble() ?? 0.0,
+      hitType: map['hitType'] as String? ?? 'unknown',
+      planeOrientation: map['planeOrientation'] as String? ?? 'surface',
+      isHighConfidence: map['isHighConfidence'] as bool? ?? false,
+      anchorId: map['anchorId'] as String? ?? '',
+      trackingState: map['trackingState'] as String? ?? 'TRACKING',
+    );
+  }
+}
+
+class ProjectedPoint {
+  final double u;
+  final double v;
+  final bool visible;
+
+  const ProjectedPoint({
+    required this.u,
+    required this.v,
+    required this.visible,
+  });
+
+  Offset? toOffset(Size size) {
+    if (!visible) return null;
+    return Offset(u * size.width, v * size.height);
+  }
+}
+
+class ProjectedSegment {
+  final double u1;
+  final double v1;
+  final double u2;
+  final double v2;
+  final bool visible;
+
+  const ProjectedSegment({
+    required this.u1,
+    required this.v1,
+    required this.u2,
+    required this.v2,
+    required this.visible,
+  });
+}
+
 // Type definitions to enforce a consistent use of the API
 typedef ARHitResultHandler = void Function(List<ARHitTestResult> hits);
 typedef ARPlaneResultHandler = void Function(int planeCount);
 typedef ErrorHandler = void Function(String error);
-typedef ARReticleHandler = void Function(bool isLocked, double distanceMeters);
-typedef ARProjectedPointsHandler = void Function(List<Offset?> points);
+typedef ARReticleHandler = void Function(ReticleHitInfo info);
+typedef ARProjectedSceneHandler = void Function(
+  List<ProjectedPoint> points,
+  List<ProjectedSegment> segments,
+);
+typedef ARDirectHitHandler = void Function(NativeHitPoint? hit);
+typedef ARTrackingFailureHandler = void Function(String? reason);
 
 /// Manages the session configuration, parameters and events of an [ARView]
 class ARSessionManager {
@@ -31,16 +144,22 @@ class ARSessionManager {
   final PlaneDetectionConfig planeDetectionConfig;
 
   /// Receives hit results from user taps with tracked planes or feature points
-  late ARHitResultHandler onPlaneOrPointTap;
+  ARHitResultHandler? onPlaneOrPointTap;
 
   /// Receives total number of Planes when a plane is detected and added to the view
-  late ARPlaneResultHandler onPlaneDetected;
+  ARPlaneResultHandler? onPlaneDetected;
 
-  /// Callback when reticle locks onto a physical surface or loses it
+  /// Callback when reticle locks onto a physical surface or updates tracking status
   ARReticleHandler? onReticleUpdated;
 
-  /// Callback receiving 2D screen projections of active 3D measurement points
-  ARProjectedPointsHandler? onPointsProjected;
+  /// Callback receiving normalized [0..1] screen projections of active 3D points and clipped segments
+  ARProjectedSceneHandler? onProjectedScene;
+
+  /// Callback for direct screen-tap hit tests with rich metadata and anchor ID
+  ARDirectHitHandler? onDirectHit;
+
+  /// Callback for ARCore tracking failure reason changes
+  ARTrackingFailureHandler? onTrackingFailure;
 
   /// Callback that is triggered once error is triggered
   ErrorHandler? onError;
@@ -50,7 +169,7 @@ class ARSessionManager {
     _channel = MethodChannel('arsession_$id');
     _channel.setMethodCallHandler(_platformCallHandler);
     if (debug) {
-      print("ARSessionManager initialized");
+      debugPrint("ARSessionManager initialized");
     }
   }
 
@@ -61,7 +180,7 @@ class ARSessionManager {
           await _channel.invokeMethod<List<dynamic>>('getCameraPose', {});
       return MatrixConverter().fromJson(serializedCameraPose!);
     } catch (e) {
-      print('Error caught: ' + e.toString());
+      debugPrint('Error caught: $e');
       return null;
     }
   }
@@ -78,7 +197,7 @@ class ARSessionManager {
       });
       return MatrixConverter().fromJson(serializedCameraPose!);
     } catch (e) {
-      print('Error caught: ' + e.toString());
+      debugPrint('Error caught: $e');
       return null;
     }
   }
@@ -119,50 +238,43 @@ class ARSessionManager {
     return distance;
   }
 
-  //Disable Camera
   void disableCamera() {
     _channel.invokeMethod<void>('disableCamera');
   }
 
-  //Enable Camera
   void enableCamera() {
     _channel.invokeMethod<void>('enableCamera');
   }
 
-  //Show or hide planes
-  void showPlanes(bool showPlanes){
+  void showPlanes(bool showPlanes) {
     _channel.invokeMethod<void>('showPlanes', {
-    "showPlanes": showPlanes,
+      "showPlanes": showPlanes,
     });
   }
 
-  /// Triggers a hit test at the exact center of the AR screen (reticle location)
-  Future<bool> hitTestCenter() async {
+  /// Performs a hit test at the exact center of the AR screen (reticle location)
+  /// and returns structured hit metadata + anchor ID, or null if no valid surface was hit.
+  Future<NativeHitPoint?> hitTestCenter() async {
     try {
-      final res = await _channel.invokeMethod<bool>('hitTestCenter');
-      return res ?? false;
+      final res =
+          await _channel.invokeMethod<Map<dynamic, dynamic>?>('hitTestCenter');
+      if (res == null) return null;
+      return NativeHitPoint.fromMap(res);
     } catch (e) {
-      return false;
+      return null;
     }
   }
 
-  /// Renders a real 3D yellow cylinder line and white endpoint spheres in the physical space
-  Future<bool> createMeasurementLine({
-    required double x1,
-    required double y1,
-    required double z1,
-    required double x2,
-    required double y2,
-    required double z2,
+  /// Syncs active 3D world points and segments to native ARCore for frame-locked projection
+  Future<bool> setMeasurementGeometry({
+    required List<Map<String, dynamic>> points,
+    required List<Map<String, int>> segments,
   }) async {
     try {
-      final res = await _channel.invokeMethod<bool>('createMeasurementLine', {
-        'x1': x1,
-        'y1': y1,
-        'z1': z1,
-        'x2': x2,
-        'y2': y2,
-        'z2': z2,
+      final res =
+          await _channel.invokeMethod<bool>('setMeasurementGeometry', {
+        'points': points,
+        'segments': segments,
       });
       return res ?? false;
     } catch (e) {
@@ -170,30 +282,23 @@ class ARSessionManager {
     }
   }
 
-  /// Clears all 3D measurement line and sphere nodes from the AR scene
-  Future<bool> clearMeasurementLines() async {
+  /// Releases a native ARCore anchor when a point is undone or deleted
+  Future<bool> releaseAnchor(String anchorId) async {
+    if (anchorId.isEmpty) return true;
     try {
-      final res = await _channel.invokeMethod<bool>('clearMeasurementLines');
+      final res = await _channel.invokeMethod<bool>('releaseAnchor', {
+        'anchorId': anchorId,
+      });
       return res ?? false;
     } catch (e) {
       return false;
     }
   }
 
-  /// Removes the most recent 3D measurement line from the AR scene
-  Future<bool> removeLastMeasurementLine() async {
+  /// Clears all native ARCore point anchors and 3D nodes
+  Future<bool> clearAllAnchors() async {
     try {
-      final res = await _channel.invokeMethod<bool>('removeLastMeasurementLine');
-      return res ?? false;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  /// Sets the list of active 3D world points to continuously project to 2D screen coordinates
-  Future<bool> setActivePoints(List<Map<String, double>> points) async {
-    try {
-      final res = await _channel.invokeMethod<bool>('setActivePoints', {'points': points});
+      final res = await _channel.invokeMethod<bool>('clearAllAnchors');
       return res ?? false;
     } catch (e) {
       return false;
@@ -202,63 +307,79 @@ class ARSessionManager {
 
   Future<void> _platformCallHandler(MethodCall call) {
     if (debug) {
-      print('_platformCallHandler call ${call.method} ${call.arguments}');
+      debugPrint('_platformCallHandler call ${call.method} ${call.arguments}');
     }
     try {
       switch (call.method) {
         case 'onError':
           if (onError != null) {
             onError!(call.arguments[0]);
-            print(call.arguments);
-          }
-          else{
-            ScaffoldMessenger.of(buildContext).showSnackBar(SnackBar(
-                content: Text(call.arguments[0]),
-                action: SnackBarAction(
-                    label: 'HIDE',
-                    onPressed:
-                    ScaffoldMessenger.of(buildContext).hideCurrentSnackBar)));
           }
           break;
         case 'onPlaneOrPointTap':
           if (onPlaneOrPointTap != null) {
             final rawHitTestResults = call.arguments as List<dynamic>;
             final serializedHitTestResults = rawHitTestResults
-                .map(
-                    (hitTestResult) => Map<String, dynamic>.from(hitTestResult))
+                .map((hitTestResult) =>
+                    Map<String, dynamic>.from(hitTestResult))
                 .toList();
-            final hitTestResults = serializedHitTestResults.map((e) {
-              return ARHitTestResult.fromJson(e);
-            }).toList();
-            onPlaneOrPointTap(hitTestResults);
+            final hitTestResults = serializedHitTestResults
+                .map((e) => ARHitTestResult.fromJson(e))
+                .toList();
+            onPlaneOrPointTap!(hitTestResults);
+          }
+          break;
+        case 'onDirectHit':
+          if (onDirectHit != null) {
+            final arg = call.arguments as Map<dynamic, dynamic>?;
+            onDirectHit!(arg != null ? NativeHitPoint.fromMap(arg) : null);
           }
           break;
         case 'onPlaneDetected':
           if (onPlaneDetected != null) {
             final planeCountResult = call.arguments as int;
-            onPlaneDetected(planeCountResult);
+            onPlaneDetected!(planeCountResult);
+          }
+          break;
+        case 'onTrackingFailure':
+          if (onTrackingFailure != null) {
+            onTrackingFailure!(call.arguments as String?);
           }
           break;
         case 'onReticleUpdated':
           if (onReticleUpdated != null) {
             final args = call.arguments as Map<dynamic, dynamic>;
-            final locked = args['locked'] as bool? ?? false;
-            final dist = (args['distance'] as num?)?.toDouble() ?? -1.0;
-            onReticleUpdated!(locked, dist);
+            onReticleUpdated!(ReticleHitInfo.fromMap(args));
           }
           break;
-        case 'onPointsProjected':
-          if (onPointsProjected != null) {
-            final rawList = call.arguments as List<dynamic>;
-            final offsets = rawList.map<Offset?>((item) {
+        case 'onProjectedScene':
+          if (onProjectedScene != null) {
+            final args = call.arguments as Map<dynamic, dynamic>;
+            final rawPoints = (args['points'] as List<dynamic>?) ?? const [];
+            final rawSegments =
+                (args['segments'] as List<dynamic>?) ?? const [];
+
+            final points = rawPoints.map((item) {
               final map = item as Map<dynamic, dynamic>;
-              final visible = map['visible'] as bool? ?? false;
-              if (!visible) return null;
-              final x = (map['x'] as num).toDouble();
-              final y = (map['y'] as num).toDouble();
-              return Offset(x, y);
+              return ProjectedPoint(
+                u: (map['u'] as num).toDouble(),
+                v: (map['v'] as num).toDouble(),
+                visible: map['visible'] as bool? ?? false,
+              );
             }).toList();
-            onPointsProjected!(offsets);
+
+            final segments = rawSegments.map((item) {
+              final map = item as Map<dynamic, dynamic>;
+              return ProjectedSegment(
+                u1: (map['u1'] as num).toDouble(),
+                v1: (map['v1'] as num).toDouble(),
+                u2: (map['u2'] as num).toDouble(),
+                v2: (map['v2'] as num).toDouble(),
+                visible: map['visible'] as bool? ?? false,
+              );
+            }).toList();
+
+            onProjectedScene!(points, segments);
           }
           break;
         case 'dispose':
@@ -266,18 +387,15 @@ class ARSessionManager {
           break;
         default:
           if (debug) {
-            print('Unimplemented method ${call.method} ');
+            debugPrint('Unimplemented method ${call.method}');
           }
       }
     } catch (e) {
-      print('Error caught: ' + e.toString());
+      debugPrint('Error caught: $e');
     }
     return Future.value();
   }
 
-  /// Function to initialize the platform-specific AR view. Can be used to initially set or update session settings.
-  /// [customPlaneTexturePath] refers to flutter assets from the app that is calling this function, NOT to assets within this plugin. Make sure
-  /// the assets are correctly registered in the pubspec.yaml of the parent app (e.g. the ./example app in this plugin's repo)
   onInitialize({
     bool showAnimatedGuide = true,
     bool showFeaturePoints = false,
@@ -285,8 +403,8 @@ class ARSessionManager {
     String? customPlaneTexturePath,
     bool showWorldOrigin = false,
     bool handleTaps = true,
-    bool handlePans = false, // nodes are not draggable by default
-    bool handleRotation = false, // nodes can not be rotated by default
+    bool handlePans = false,
+    bool handleRotation = false,
   }) {
     _channel.invokeMethod<void>('init', {
       'showAnimatedGuide': showAnimatedGuide,
@@ -301,20 +419,7 @@ class ARSessionManager {
     });
   }
 
-
-  /// Dispose the AR view on the platforms to pause the scenes and disconnect the platform handlers.
-  /// You should call this before removing the AR view to prevent out of memory erros
-  dispose() async {
-    try {
-      await _channel.invokeMethod<void>("dispose");
-    } catch (e) {
-      print(e);
-    }
-  }
-
-  /// Returns a future ImageProvider that contains a screenshot of the current AR Scene
-  Future<ImageProvider> snapshot() async {
-    final result = await _channel.invokeMethod<Uint8List>('snapshot');
-    return MemoryImage(result!);
+  dispose() {
+    _channel.invokeMethod<void>("dispose");
   }
 }

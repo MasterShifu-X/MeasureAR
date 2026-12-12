@@ -15,14 +15,18 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.opengl.Matrix
 import androidx.lifecycle.Lifecycle
+import com.google.ar.core.Anchor
 import com.google.ar.core.Anchor.CloudAnchorState
 import com.google.ar.core.Config
+import com.google.ar.core.DepthPoint
 import com.google.ar.core.Frame
-import com.google.ar.core.InstantPlacementPoint
+import com.google.ar.core.HitResult
 import com.google.ar.core.Plane
 import com.google.ar.core.Point
 import com.google.ar.core.Pose
+import com.google.ar.core.TrackingFailureReason
 import com.google.ar.core.TrackingState
+import java.util.UUID
 import com.uhg0.ar_flutter_plugin_2.Serialization.deserializeMatrix4
 import com.uhg0.ar_flutter_plugin_2.Serialization.serializeHitResult
 import io.flutter.plugin.common.BinaryMessenger
@@ -96,9 +100,34 @@ class ArView(
     private var handleRotation = false
     private var isSessionPaused = false
 
-    private val activePoints3D = mutableListOf<FloatArray>()
+    private data class PointSpec(
+        val id: String,
+        var x: Float,
+        var y: Float,
+        var z: Float,
+        val anchorId: String?,
+    )
+
+    private data class SelectedHit(
+        val hit: HitResult,
+        val hitType: String,
+        val planeOrientation: String,
+        val isHighConfidence: Boolean,
+    )
+
+    private val pointAnchors = mutableMapOf<String, Anchor>()
+    private val activePoints = mutableListOf<PointSpec>()
+    private val activeSegments = mutableListOf<Pair<Int, Int>>()
+
     private var lastReticleLocked = false
     private var lastSurfaceDist = -1.0
+    private var lastReticleX = 0.0
+    private var lastReticleY = 0.0
+    private var lastReticleZ = 0.0
+    private var lastHitType = ""
+    private var lastPlaneOrientation = ""
+    private var lastTrackingState = ""
+    private var lastFailureReason = ""
     private var lastReticleCheckTime = 0L
 
     private class PointCloudNode(
@@ -119,10 +148,12 @@ class ArView(
                 "disableCamera" -> handleDisableCamera(result)
                 "enableCamera" -> handleEnableCamera(result)
                 "hitTestCenter" -> handleHitTestCenter(result)
+                "setMeasurementGeometry" -> handleSetMeasurementGeometry(call, result)
+                "releaseAnchor" -> handleReleaseAnchor(call, result)
+                "clearAllAnchors" -> handleClearAllAnchors(result)
                 "createMeasurementLine" -> handleCreateMeasurementLine(call, result)
                 "clearMeasurementLines" -> handleClearMeasurementLines(result)
                 "removeLastMeasurementLine" -> handleRemoveLastMeasurementLine(result)
-                "setActivePoints" -> handleSetActivePoints(call, result)
                 else -> result.notImplemented()
             }
         }
@@ -147,69 +178,196 @@ class ArView(
 
     private val measurementNodes = mutableListOf<Node>()
 
+    private fun planeOrientationName(type: Plane.Type): String {
+        return when (type) {
+            Plane.Type.HORIZONTAL_UPWARD_FACING -> "horizontal_up"
+            Plane.Type.HORIZONTAL_DOWNWARD_FACING -> "horizontal_down"
+            Plane.Type.VERTICAL -> "vertical"
+        }
+    }
+
+    private fun selectBestHit(frame: Frame, xPx: Float, yPx: Float): SelectedHit? {
+        if (frame.camera.trackingState != TrackingState.TRACKING) return null
+        val hits = frame.hitTest(xPx, yPx)
+        if (hits.isEmpty()) return null
+
+        // 1. Tracked Plane inside actual polygon bounds (not subsumed)
+        for (hit in hits) {
+            val tr = hit.trackable
+            if (tr is Plane &&
+                tr.trackingState == TrackingState.TRACKING &&
+                tr.subsumedBy == null &&
+                tr.isPoseInPolygon(hit.hitPose)
+            ) {
+                val d = hit.distance
+                if (d.isFinite() && d in 0.05f..20.0f) {
+                    return SelectedHit(hit, "plane_polygon", planeOrientationName(tr.type), true)
+                }
+            }
+        }
+
+        // 2. DepthPoint (when Depth API is supported & enabled)
+        for (hit in hits) {
+            val tr = hit.trackable
+            if (tr is DepthPoint && tr.trackingState == TrackingState.TRACKING) {
+                val d = hit.distance
+                if (d.isFinite() && d in 0.05f..10.0f) {
+                    return SelectedHit(hit, "depth", "surface", true)
+                }
+            }
+        }
+
+        // 3. Feature point with estimated surface normal
+        for (hit in hits) {
+            val tr = hit.trackable
+            if (tr is Point &&
+                tr.trackingState == TrackingState.TRACKING &&
+                tr.orientationMode == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL
+            ) {
+                val d = hit.distance
+                if (d.isFinite() && d in 0.05f..10.0f) {
+                    return SelectedHit(hit, "feature_point", "surface", true)
+                }
+            }
+        }
+
+        // 4. Fallback: Tracked Plane within bounding extents
+        for (hit in hits) {
+            val tr = hit.trackable
+            if (tr is Plane &&
+                tr.trackingState == TrackingState.TRACKING &&
+                tr.subsumedBy == null &&
+                tr.isPoseInExtents(hit.hitPose)
+            ) {
+                val d = hit.distance
+                if (d.isFinite() && d in 0.05f..20.0f) {
+                    return SelectedHit(hit, "plane_extent", planeOrientationName(tr.type), false)
+                }
+            }
+        }
+
+        return null
+    }
+
+    private fun buildHitPayloadAndAnchor(selected: SelectedHit): Map<String, Any>? {
+        val pose = selected.hit.hitPose
+        val tx = pose.tx().toDouble()
+        val ty = pose.ty().toDouble()
+        val tz = pose.tz().toDouble()
+        val dist = selected.hit.distance.toDouble()
+        if (!tx.isFinite() || !ty.isFinite() || !tz.isFinite() || !dist.isFinite()) return null
+
+        var anchorId = ""
+        try {
+            if (pointAnchors.size < 40) {
+                val anchor = selected.hit.createAnchor()
+                anchorId = UUID.randomUUID().toString()
+                pointAnchors[anchorId] = anchor
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Anchor creation skipped: ${e.message}")
+        }
+
+        return mapOf(
+            "x" to tx,
+            "y" to ty,
+            "z" to tz,
+            "distance" to dist,
+            "hitType" to selected.hitType,
+            "planeOrientation" to selected.planeOrientation,
+            "isHighConfidence" to selected.isHighConfidence,
+            "anchorId" to anchorId,
+            "trackingState" to "TRACKING",
+        )
+    }
+
     private fun handleHitTestCenter(result: MethodChannel.Result) {
         try {
+            val frame = sceneView.frame
+            if (frame == null) {
+                result.success(null)
+                return
+            }
             val centerX = sceneView.width / 2.0f
             val centerY = sceneView.height / 2.0f
+            if (centerX <= 0f || centerY <= 0f) {
+                result.success(null)
+                return
+            }
 
-            sceneView.session?.update()?.let { frame ->
-                val hitResults = frame.hitTest(centerX, centerY)
-
-                // 1. Prioritize tracked plane
-                val planeHit = hitResults.firstOrNull { hit ->
-                    val trackable = hit.trackable
-                    trackable is Plane && trackable.trackingState == TrackingState.TRACKING
-                }
-
-                // 2. Fallback to oriented feature point
-                val pointHit = if (planeHit == null) {
-                    hitResults.firstOrNull { hit ->
-                        val trackable = hit.trackable
-                        trackable is Point && trackable.trackingState == TrackingState.TRACKING &&
-                        trackable.orientationMode == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL
-                    }
-                } else null
-
-                val chosenHit = planeHit ?: pointHit
-
-                if (chosenHit != null) {
-                    val hitType = if (chosenHit.trackable is Plane) 1 else 2
-                    val hitData = listOf(
-                        mapOf(
-                            "type" to hitType,
-                            "distance" to chosenHit.distance.toDouble(),
-                            "position" to mapOf(
-                                "x" to chosenHit.hitPose.tx().toDouble(),
-                                "y" to chosenHit.hitPose.ty().toDouble(),
-                                "z" to chosenHit.hitPose.tz().toDouble(),
-                            ),
-                        )
-                    )
-                    notifyPlaneOrPointTap(hitData)
-                    result.success(true)
-                } else {
-                    notifyPlaneOrPointTap(emptyList())
-                    result.success(false)
-                }
-            } ?: result.success(false)
+            val selected = selectBestHit(frame, centerX, centerY)
+            if (selected == null) {
+                result.success(null)
+                return
+            }
+            val payload = buildHitPayloadAndAnchor(selected)
+            result.success(payload)
         } catch (e: Exception) {
             result.error("HIT_TEST_CENTER_ERROR", e.message, null)
         }
     }
 
-    private fun handleSetActivePoints(call: MethodCall, result: MethodChannel.Result) {
+    private fun handleSetMeasurementGeometry(call: MethodCall, result: MethodChannel.Result) {
         try {
-            val points = call.argument<List<Map<String, Any>>>("points") ?: emptyList()
-            activePoints3D.clear()
-            for (pt in points) {
+            val pointsRaw = call.argument<List<Map<String, Any>>>("points") ?: emptyList()
+            val segmentsRaw = call.argument<List<Map<String, Any>>>("segments") ?: emptyList()
+
+            activePoints.clear()
+            for (pt in pointsRaw) {
+                val id = pt["id"] as? String ?: ""
                 val x = ((pt["x"] as? Number) ?: 0.0).toFloat()
                 val y = ((pt["y"] as? Number) ?: 0.0).toFloat()
                 val z = ((pt["z"] as? Number) ?: 0.0).toFloat()
-                activePoints3D.add(floatArrayOf(x, y, z))
+                val anchorId = (pt["anchorId"] as? String)?.takeIf { it.isNotEmpty() }
+                activePoints.add(PointSpec(id, x, y, z, anchorId))
+            }
+
+            activeSegments.clear()
+            for (seg in segmentsRaw) {
+                val a = (seg["a"] as? Number)?.toInt() ?: -1
+                val b = (seg["b"] as? Number)?.toInt() ?: -1
+                if (a in activePoints.indices && b in activePoints.indices) {
+                    activeSegments.add(Pair(a, b))
+                }
+            }
+
+            result.success(true)
+        } catch (e: Exception) {
+            result.error("SET_GEOMETRY_ERROR", e.message, null)
+        }
+    }
+
+    private fun handleReleaseAnchor(call: MethodCall, result: MethodChannel.Result) {
+        try {
+            val anchorId = call.argument<String>("anchorId")
+            if (!anchorId.isNullOrEmpty()) {
+                pointAnchors.remove(anchorId)?.let { anchor ->
+                    try {
+                        anchor.detach()
+                    } catch (_: Exception) {
+                    }
+                }
             }
             result.success(true)
         } catch (e: Exception) {
-            result.error("SET_POINTS_ERROR", e.message, null)
+            result.error("RELEASE_ANCHOR_ERROR", e.message, null)
+        }
+    }
+
+    private fun handleClearAllAnchors(result: MethodChannel.Result) {
+        try {
+            pointAnchors.values.forEach { anchor ->
+                try {
+                    anchor.detach()
+                } catch (_: Exception) {
+                }
+            }
+            pointAnchors.clear()
+            activePoints.clear()
+            activeSegments.clear()
+            result.success(true)
+        } catch (e: Exception) {
+            result.error("CLEAR_ANCHORS_ERROR", e.message, null)
         }
     }
 
@@ -358,8 +516,12 @@ class ArView(
             sharedLifecycle = lifecycle,
             sessionConfiguration = { session, config ->
                 config.apply {
-                    depthMode = Config.DepthMode.DISABLED
-                    instantPlacementMode = Config.InstantPlacementMode.LOCAL_Y_UP
+                    depthMode = if (session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
+                        Config.DepthMode.AUTOMATIC
+                    } else {
+                        Config.DepthMode.DISABLED
+                    }
+                    instantPlacementMode = Config.InstantPlacementMode.DISABLED
                     lightEstimationMode = Config.LightEstimationMode.ENVIRONMENTAL_HDR
                     focusMode = Config.FocusMode.AUTO
                     planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
@@ -581,7 +743,7 @@ class ArView(
                         3 -> Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
                         else -> Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
                     }
-                    instantPlacementMode = Config.InstantPlacementMode.LOCAL_Y_UP
+                    instantPlacementMode = Config.InstantPlacementMode.DISABLED
                 })
             }
 
@@ -609,154 +771,18 @@ class ArView(
                     pointCloudNodes.toList().forEach { removePointCloudNode(it) }
                 }
 
-                onFrame = { frameTime ->
+                onSessionUpdated = { _, frame ->
                     try {
                         if (!isSessionPaused) {
-                            session?.update()?.let { frame ->
-                                if (showAnimatedGuide) {
-                                    frame.getUpdatedTrackables(Plane::class.java).forEach { plane ->
-                                        if (plane.trackingState == TrackingState.TRACKING) {
-                                            rootLayout.findViewWithTag<View>("hand_motion_layout")?.let { handMotionLayout ->
-                                                rootLayout.removeView(handMotionLayout)
-                                                showAnimatedGuide = false
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if (showFeaturePoints) {
-                                    val currentFps = frame.fps(lastPointCloudFrame)
-                                    if (currentFps < 10) {
-                                        frame.acquirePointCloud()?.let { pointCloud ->
-                                            if (pointCloud.timestamp != lastPointCloudTimestamp) {
-                                                lastPointCloudFrame = frame
-                                                lastPointCloudTimestamp = pointCloud.timestamp
-
-                                                val pointsSize = pointCloud.ids?.limit() ?: 0
-
-                                                if (pointCloudNodes.isNotEmpty()) {
-                                                }
-                                                pointCloudNodes.toList().forEach { removePointCloudNode(it) }
-
-                                                val pointsBuffer = pointCloud.points
-                                                for (index in 0 until pointsSize) {
-                                                    val pointIndex = index * 4
-                                                    val position =
-                                                        Position(
-                                                            pointsBuffer[pointIndex],
-                                                            pointsBuffer[pointIndex + 1],
-                                                            pointsBuffer[pointIndex + 2],
-                                                        )
-                                                    val confidence = pointsBuffer[pointIndex + 3]
-                                                    addPointCloudNode(index, position, confidence)
-                                                }
-
-                                                pointCloud.release()
-                                            }
-                                        }
-                                    }
-                                }
-
-                                frame.getUpdatedTrackables(Plane::class.java).forEach { plane ->
-                                    if (plane.trackingState == TrackingState.TRACKING &&
-                                        !detectedPlanes.contains(plane)
-                                    ) {
-                                        detectedPlanes.add(plane)
-                                        mainScope.launch {
-                                            sessionChannel.invokeMethod("onPlaneDetected", detectedPlanes.size)
-                                        }
-                                    }
-                                }
-
-                                // 1. Center Reticle Surface Tracking
-                                val now = System.currentTimeMillis()
-                                if (now - lastReticleCheckTime > 50) {
-                                    lastReticleCheckTime = now
-                                    val cx = sceneView.width / 2.0f
-                                    val cy = sceneView.height / 2.0f
-                                    if (cx > 0 && cy > 0) {
-                                        val centerHits = frame.hitTest(cx, cy)
-                                        val hasPlane = centerHits.any { h ->
-                                            val tr = h.trackable
-                                            tr is Plane && tr.trackingState == TrackingState.TRACKING
-                                        }
-                                        val hasPoint = if (!hasPlane) {
-                                            centerHits.any { h ->
-                                                val tr = h.trackable
-                                                tr is Point && tr.trackingState == TrackingState.TRACKING &&
-                                                tr.orientationMode == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL
-                                            }
-                                        } else false
-
-                                        val isLocked = hasPlane || hasPoint
-                                        val dist = if (isLocked) {
-                                            val h = centerHits.firstOrNull { 
-                                                it.trackable is Plane || 
-                                                (it.trackable is Point && (it.trackable as Point).orientationMode == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL)
-                                            }
-                                            h?.distance?.toDouble() ?: -1.0
-                                        } else -1.0
-
-                                        if (isLocked != lastReticleLocked || Math.abs(dist - lastSurfaceDist) > 0.05) {
-                                            lastReticleLocked = isLocked
-                                            lastSurfaceDist = dist
-                                            mainScope.launch {
-                                                sessionChannel.invokeMethod("onReticleUpdated", mapOf(
-                                                    "locked" to isLocked,
-                                                    "distance" to dist
-                                                ))
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // 2. Project 3D Measurement Points to 2D Screen Coordinates
-                                if (activePoints3D.isNotEmpty()) {
-                                    val camera = frame.camera
-                                    if (camera.trackingState == TrackingState.TRACKING) {
-                                        val viewMatrix = FloatArray(16)
-                                        val projMatrix = FloatArray(16)
-                                        camera.getViewMatrix(viewMatrix, 0)
-                                        camera.getProjectionMatrix(projMatrix, 0, 0.05f, 100.0f)
-
-                                        val projectedList = ArrayList<Map<String, Any>>()
-                                        for (pt in activePoints3D) {
-                                            val worldPos = floatArrayOf(pt[0], pt[1], pt[2], 1.0f)
-                                            val eyePos = FloatArray(4)
-                                            Matrix.multiplyMV(eyePos, 0, viewMatrix, 0, worldPos, 0)
-
-                                            if (eyePos[2] < 0) {
-                                                val clipPos = FloatArray(4)
-                                                Matrix.multiplyMV(clipPos, 0, projMatrix, 0, eyePos, 0)
-                                                val w = clipPos[3]
-                                                if (w > 0.001f) {
-                                                    val ndcX = clipPos[0] / w
-                                                    val ndcY = clipPos[1] / w
-                                                    val screenX = (ndcX + 1.0) * 0.5 * sceneView.width.toDouble()
-                                                    val screenY = (1.0 - ndcY) * 0.5 * sceneView.height.toDouble()
-                                                    projectedList.add(mapOf("x" to screenX, "y" to screenY, "visible" to true))
-                                                    continue
-                                                }
-                                            }
-                                            projectedList.add(mapOf("x" to 0.0, "y" to 0.0, "visible" to false))
-                                        }
-
-                                        mainScope.launch {
-                                            sessionChannel.invokeMethod("onPointsProjected", projectedList)
-                                        }
-                                    }
-                                }
-                            }
+                            processArFrame(frame)
                         }
                     } catch (e: Exception) {
                         when (e) {
                             is SessionPausedException -> {
-                                // Ignorer silencieusement cette exception quand la session est en pause
                                 Log.d(TAG, "Session paused, skipping frame update")
                             }
                             else -> {
-                                Log.e(TAG, "Error during frame update", e)
-                                e.printStackTrace()
+                                Log.e(TAG, "Error during session frame update", e)
                             }
                         }
                     }
@@ -777,46 +803,21 @@ class ArView(
                                 if (anchorName != null) break
                                 currentNode = currentNode.parent
                             }
-                            if(handleTaps) {
+                            if (handleTaps) {
                                 objectChannel.invokeMethod("onNodeTap", listOf(anchorName))
                             }
                             true
                         } else {
-                            session?.update()?.let { frame ->
-                                val hitResults = frame.hitTest(motionEvent)
-
-                                val planeHit = hitResults.firstOrNull { hit ->
-                                    val trackable = hit.trackable
-                                    trackable is Plane && trackable.trackingState == TrackingState.TRACKING
-                                }
-                                val pointHit = if (planeHit == null) {
-                                    hitResults.firstOrNull { hit ->
-                                        val trackable = hit.trackable
-                                        trackable is Point && trackable.trackingState == TrackingState.TRACKING &&
-                                        trackable.orientationMode == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL
+                            if (handleTaps) {
+                                val frame = sceneView.frame
+                                val payload = if (frame != null) {
+                                    selectBestHit(frame, motionEvent.x, motionEvent.y)?.let { selected ->
+                                        buildHitPayloadAndAnchor(selected)
                                     }
                                 } else null
 
-                                val chosenHit = planeHit ?: pointHit
-
-                                if (chosenHit != null) {
-                                    val hitType = if (chosenHit.trackable is Plane) 1 else 2
-                                    notifyPlaneOrPointTap(
-                                        listOf(
-                                            mapOf(
-                                                "type" to hitType,
-                                                "distance" to chosenHit.distance.toDouble(),
-                                                "position" to
-                                                    mapOf(
-                                                        "x" to chosenHit.hitPose.tx().toDouble(),
-                                                        "y" to chosenHit.hitPose.ty().toDouble(),
-                                                        "z" to chosenHit.hitPose.tz().toDouble(),
-                                                    ),
-                                            )
-                                        )
-                                    )
-                                } else {
-                                    notifyPlaneOrPointTap(emptyList())
+                                mainScope.launch {
+                                    sessionChannel.invokeMethod("onDirectHit", payload)
                                 }
                             }
                             true
@@ -1188,6 +1189,7 @@ class ArView(
             val showPlanes = call.argument<Boolean>("showPlanes") ?: false
             sceneView.apply {
                 planeRenderer.isEnabled = showPlanes
+                planeRenderer.isVisible = showPlanes
             }
             result.success(null)
         } catch (e: Exception) {
@@ -1424,10 +1426,277 @@ class ArView(
         sessionChannel.setMethodCallHandler(null)
         objectChannel.setMethodCallHandler(null)
         anchorChannel.setMethodCallHandler(null)
+        pointAnchors.values.forEach { anchor ->
+            try {
+                anchor.detach()
+            } catch (_: Exception) {
+            }
+        }
+        pointAnchors.clear()
+        activePoints.clear()
+        activeSegments.clear()
+        measurementNodes.clear()
         nodesMap.clear()
         sceneView.destroy()
         pointCloudNodes.toList().forEach { removePointCloudNode(it) }
         pointCloudModelInstances.clear()
+    }
+
+    private fun processArFrame(frame: Frame) {
+        if (showAnimatedGuide) {
+            frame.getUpdatedTrackables(Plane::class.java).forEach { plane ->
+                if (plane.trackingState == TrackingState.TRACKING) {
+                    rootLayout.findViewWithTag<View>("hand_motion_layout")?.let { handMotionLayout ->
+                        rootLayout.removeView(handMotionLayout)
+                        showAnimatedGuide = false
+                    }
+                }
+            }
+        }
+
+        if (showFeaturePoints) {
+            val currentFps = frame.fps(lastPointCloudFrame)
+            if (currentFps < 10) {
+                frame.acquirePointCloud()?.let { pointCloud ->
+                    if (pointCloud.timestamp != lastPointCloudTimestamp) {
+                        lastPointCloudFrame = frame
+                        lastPointCloudTimestamp = pointCloud.timestamp
+
+                        val pointsSize = pointCloud.ids?.limit() ?: 0
+                        pointCloudNodes.toList().forEach { removePointCloudNode(it) }
+
+                        val pointsBuffer = pointCloud.points
+                        for (index in 0 until pointsSize) {
+                            val pointIndex = index * 4
+                            val position = Position(
+                                pointsBuffer[pointIndex],
+                                pointsBuffer[pointIndex + 1],
+                                pointsBuffer[pointIndex + 2],
+                            )
+                            val confidence = pointsBuffer[pointIndex + 3]
+                            addPointCloudNode(index, position, confidence)
+                        }
+                        pointCloud.release()
+                    }
+                }
+            }
+        }
+
+        frame.getUpdatedTrackables(Plane::class.java).forEach { plane ->
+            if (plane.trackingState == TrackingState.TRACKING &&
+                !detectedPlanes.contains(plane)
+            ) {
+                detectedPlanes.add(plane)
+                mainScope.launch {
+                    sessionChannel.invokeMethod("onPlaneDetected", detectedPlanes.size)
+                }
+            }
+        }
+
+        val camera = frame.camera
+        val trackingStateName = camera.trackingState.name
+        val failureReasonName = if (camera.trackingState != TrackingState.TRACKING) {
+            camera.trackingFailureReason.name
+        } else {
+            TrackingFailureReason.NONE.name
+        }
+
+        // 1. Center Reticle Surface Tracking (throttled ~20Hz)
+        val now = System.currentTimeMillis()
+        if (now - lastReticleCheckTime >= 50) {
+            lastReticleCheckTime = now
+            val cx = sceneView.width / 2.0f
+            val cy = sceneView.height / 2.0f
+
+            if (camera.trackingState == TrackingState.TRACKING && cx > 0f && cy > 0f) {
+                val selected = selectBestHit(frame, cx, cy)
+                val isLocked = selected != null
+                val dist = selected?.hit?.distance?.toDouble() ?: -1.0
+                val rx = selected?.hit?.hitPose?.tx()?.toDouble() ?: 0.0
+                val ry = selected?.hit?.hitPose?.ty()?.toDouble() ?: 0.0
+                val rz = selected?.hit?.hitPose?.tz()?.toDouble() ?: 0.0
+                val hType = selected?.hitType ?: "none"
+                val pOrient = selected?.planeOrientation ?: "none"
+
+                val movedSignificantly = isLocked && (
+                    kotlin.math.abs(rx - lastReticleX) > 0.002 ||
+                    kotlin.math.abs(ry - lastReticleY) > 0.002 ||
+                    kotlin.math.abs(rz - lastReticleZ) > 0.002 ||
+                    kotlin.math.abs(dist - lastSurfaceDist) > 0.002
+                )
+
+                if (isLocked != lastReticleLocked ||
+                    hType != lastHitType ||
+                    pOrient != lastPlaneOrientation ||
+                    trackingStateName != lastTrackingState ||
+                    failureReasonName != lastFailureReason ||
+                    movedSignificantly
+                ) {
+                    lastReticleLocked = isLocked
+                    lastSurfaceDist = dist
+                    lastReticleX = rx
+                    lastReticleY = ry
+                    lastReticleZ = rz
+                    lastHitType = hType
+                    lastPlaneOrientation = pOrient
+                    lastTrackingState = trackingStateName
+                    lastFailureReason = failureReasonName
+
+                    val payload = HashMap<String, Any>()
+                    payload["locked"] = isLocked
+                    payload["distance"] = dist
+                    if (isLocked) {
+                        payload["x"] = rx
+                        payload["y"] = ry
+                        payload["z"] = rz
+                    }
+                    payload["hitType"] = hType
+                    payload["planeOrientation"] = pOrient
+                    payload["trackingState"] = trackingStateName
+                    payload["failureReason"] = failureReasonName
+
+                    mainScope.launch {
+                        sessionChannel.invokeMethod("onReticleUpdated", payload)
+                    }
+                }
+            } else if (lastReticleLocked ||
+                trackingStateName != lastTrackingState ||
+                failureReasonName != lastFailureReason
+            ) {
+                lastReticleLocked = false
+                lastSurfaceDist = -1.0
+                lastHitType = "none"
+                lastPlaneOrientation = "none"
+                lastTrackingState = trackingStateName
+                lastFailureReason = failureReasonName
+
+                mainScope.launch {
+                    sessionChannel.invokeMethod(
+                        "onReticleUpdated",
+                        mapOf(
+                            "locked" to false,
+                            "distance" to -1.0,
+                            "hitType" to "none",
+                            "planeOrientation" to "none",
+                            "trackingState" to trackingStateName,
+                            "failureReason" to failureReasonName,
+                        ),
+                    )
+                }
+            }
+        }
+
+        // 2. Project active 3D points & near-plane clipped segments into normalized [0..1] UV space
+        if ((activePoints.isNotEmpty() || activeSegments.isNotEmpty()) &&
+            camera.trackingState == TrackingState.TRACKING &&
+            sceneView.width > 0 &&
+            sceneView.height > 0
+        ) {
+            val viewMatrix = FloatArray(16)
+            val projMatrix = FloatArray(16)
+            camera.getViewMatrix(viewMatrix, 0)
+            camera.getProjectionMatrix(projMatrix, 0, 0.05f, 100.0f)
+
+            val eyePoints = ArrayList<FloatArray>(activePoints.size)
+            val projectedPoints = ArrayList<Map<String, Any>>(activePoints.size)
+            val nearZ = -0.05f
+
+            for (pt in activePoints) {
+                var wx = pt.x
+                var wy = pt.y
+                var wz = pt.z
+                if (pt.anchorId != null) {
+                    val anchor = pointAnchors[pt.anchorId]
+                    if (anchor != null && anchor.trackingState == TrackingState.TRACKING) {
+                        val pose = anchor.pose
+                        wx = pose.tx()
+                        wy = pose.ty()
+                        wz = pose.tz()
+                    }
+                }
+
+                val worldPos = floatArrayOf(wx, wy, wz, 1.0f)
+                val eyePos = FloatArray(4)
+                Matrix.multiplyMV(eyePos, 0, viewMatrix, 0, worldPos, 0)
+                eyePoints.add(eyePos)
+
+                if (eyePos[2] < nearZ) {
+                    val clipPos = FloatArray(4)
+                    Matrix.multiplyMV(clipPos, 0, projMatrix, 0, eyePos, 0)
+                    val w = clipPos[3]
+                    if (w > 0.001f) {
+                        val ndcX = (clipPos[0] / w).toDouble()
+                        val ndcY = (clipPos[1] / w).toDouble()
+                        val u = (ndcX + 1.0) * 0.5
+                        val v = (1.0 - ndcY) * 0.5
+                        projectedPoints.add(mapOf("u" to u, "v" to v, "visible" to true))
+                        continue
+                    }
+                }
+                projectedPoints.add(mapOf("u" to 0.0, "v" to 0.0, "visible" to false))
+            }
+
+            val projectedSegments = ArrayList<Map<String, Any>>(activeSegments.size)
+            for ((idxA, idxB) in activeSegments) {
+                val eyeA = eyePoints[idxA]
+                val eyeB = eyePoints[idxB]
+                if (eyeA[2] >= nearZ && eyeB[2] >= nearZ) {
+                    projectedSegments.add(
+                        mapOf("u1" to 0.0, "v1" to 0.0, "u2" to 0.0, "v2" to 0.0, "visible" to false)
+                    )
+                    continue
+                }
+
+                val pA = eyeA.copyOf()
+                val pB = eyeB.copyOf()
+                if (pA[2] >= nearZ) {
+                    val denom = pB[2] - pA[2]
+                    if (kotlin.math.abs(denom) > 1e-6f) {
+                        val t = (nearZ - pA[2]) / denom
+                        pA[0] += t * (pB[0] - pA[0])
+                        pA[1] += t * (pB[1] - pA[1])
+                        pA[2] = nearZ
+                    }
+                }
+                if (pB[2] >= nearZ) {
+                    val denom = pA[2] - pB[2]
+                    if (kotlin.math.abs(denom) > 1e-6f) {
+                        val t = (nearZ - pB[2]) / denom
+                        pB[0] += t * (pA[0] - pB[0])
+                        pB[1] += t * (pA[1] - pB[1])
+                        pB[2] = nearZ
+                    }
+                }
+
+                val clipA = FloatArray(4)
+                val clipB = FloatArray(4)
+                Matrix.multiplyMV(clipA, 0, projMatrix, 0, pA, 0)
+                Matrix.multiplyMV(clipB, 0, projMatrix, 0, pB, 0)
+
+                val wA = clipA[3]
+                val wB = clipB[3]
+                if (wA > 0.001f && wB > 0.001f) {
+                    val u1 = ((clipA[0] / wA).toDouble() + 1.0) * 0.5
+                    val v1 = (1.0 - (clipA[1] / wA).toDouble()) * 0.5
+                    val u2 = ((clipB[0] / wB).toDouble() + 1.0) * 0.5
+                    val v2 = (1.0 - (clipB[1] / wB).toDouble()) * 0.5
+                    projectedSegments.add(
+                        mapOf("u1" to u1, "v1" to v1, "u2" to u2, "v2" to v2, "visible" to true)
+                    )
+                } else {
+                    projectedSegments.add(
+                        mapOf("u1" to 0.0, "v1" to 0.0, "u2" to 0.0, "v2" to 0.0, "visible" to false)
+                    )
+                }
+            }
+
+            mainScope.launch {
+                sessionChannel.invokeMethod(
+                    "onProjectedScene",
+                    mapOf("points" to projectedPoints, "segments" to projectedSegments),
+                )
+            }
+        }
     }
 
     private fun notifyError(error: String) {
