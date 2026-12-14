@@ -17,7 +17,7 @@ Android Augmented-Reality point-to-point distance measurement application built 
 - **Pure Dart Domain & Services (`lib/core/`, `lib/features/measure/domain/`):**
   - `GeometryUtils`: 3D Euclidean metric distance (`sqrt((x2-x1)^2 + (y2-y1)^2 + (z2-z1)^2)`), conversions (`mm`, `cm`, `m`, `in`, `ft`), adaptive rounding, and range validation.
   - `ArCapabilityService`: Typed wrapper around native ARCore availability and Depth API checks.
-  - `StorageService`: Local persistence (`shared_preferences`) for user settings and saved measurement sessions.
+  - `StorageService`: Local-first SQLite persistence (`sqflite`, initialized from `database/measure_ar.sql`) for saved sessions/measurements and `shared_preferences` for lightweight user settings.
 
 - **Apple-Inspired Fluid UI (`lib/core/theme/apple_theme.dart`, `lib/features/measure/presentation/`):**
   - Camera-first edge-to-edge viewfinder with translucent frosted glass chrome (`AppleGlassSurface`).

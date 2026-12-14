@@ -99,6 +99,9 @@ class _MeasureScreenState extends State<MeasureScreen>
     WidgetsBinding.instance.removeObserver(this);
     _noticeTimer?.cancel();
     _arSessionManager?.dispose();
+    if (widget.storageService == null) {
+      _storageService.close();
+    }
     super.dispose();
   }
 
@@ -669,11 +672,17 @@ class _MeasureScreenState extends State<MeasureScreen>
             measurements: List.of(_measurements),
             note: note,
           );
-          await _storageService.saveSession(session);
-          final refreshed = await _storageService.loadSessions();
-          if (mounted) {
-            setState(() => _savedSessions = refreshed);
-            _showTransientNotice('Session saved locally');
+          try {
+            await _storageService.saveSession(session);
+            final refreshed = await _storageService.loadSessions();
+            if (mounted) {
+              setState(() => _savedSessions = refreshed);
+              _showTransientNotice('Session saved to local database');
+            }
+          } catch (_) {
+            if (mounted) {
+              _showTransientNotice('Could not save session. Please retry.');
+            }
           }
         },
         onDeleteSavedSession: (id) async {
